@@ -68,7 +68,9 @@ public sealed class Program
                 }
             }
         }
-        // No rewind: delayed packets spawn at their arrival time.
+        // In rewind mode, fast-forward the validated historical shot to the present.
+        if(withCalculations) shot.pos=origin+dir*(Speed*((float)(tick-fireTick)/Rate));
+        // Without rewind: delayed packets spawn at their arrival time.
         bullets.Add(shot);
     }
     void Simulate(){
