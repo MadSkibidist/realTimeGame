@@ -1,370 +1,112 @@
-using System;
-using System.Collections.Generic;
-using System.Diagnostics;
-using System.Linq;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
-using System.Text;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace LagCompensationServer;
 
-public sealed class BulletSnapshot
+public sealed class Program
 {
-    public int id;
-    public int owner;
-    public float x;
-    public float y;
-}
+    const int Port=9050, Rate=60, HistorySize=60;
+    const float Speed=10f, Radius=.22f, MaxTravel=8.062258f;
+    static readonly JsonSerializerOptions JsonOptions=new(){PropertyNamingPolicy=null,IncludeFields=true};
+    readonly UdpClient udp=new(Port);
+    readonly ConcurrentQueue<(byte[] data,IPEndPoint ep)> incoming=new();
+    readonly Dictionary<IPEndPoint,byte> clients=new();
+    readonly Dictionary<byte,uint> lastSeq=new();
+    readonly List<Bullet> bullets=new();
+    readonly Frame?[] history=new Frame[HistorySize];
+    readonly CancellationTokenSource stop=new();
+    volatile bool withCalculations=true;
+    bool collided; string message="WAITING FOR PLAYERS"; V hit;
+    long tick; uint snapshotSeq; int nextId=1;
+    static readonly V P1=new(-7,-4),P2=new(7,4),D1=V.Unit(1,1),D2=V.Unit(-1,-1);
 
-public sealed class WorldSnapshot
-{
-    public int sequenceID;
-    public float p1X;
-    public float p1Y;
-    public float p2X;
-    public float p2Y;
-    public bool isColliding;
-    public bool withCalculations;
-    public string message = "WAITING FOR PLAYERS";
-    public float hitX;
-    public float hitY;
-    public BulletSnapshot[] bullets = Array.Empty<BulletSnapshot>();
-}
-
-internal sealed class Bullet
-{
-    public int Id;
-    public int Owner;
-    public float X;
-    public float Y;
-    public bool Active = true;
-
-    public BulletSnapshot ToSnapshot() => new() { id = Id, owner = Owner, x = X, y = Y };
-}
-
-internal sealed class Server
-{
-    private const int Port = 9050;
-    private const int TickRate = 60;
-    private const float TickSeconds = 1f / TickRate;
-    private const float BulletSpeed = 10f;
-    private const float CollisionRadius = 0.28f;
-    private const int HistoryLength = 60;
-    private const byte FireMask = 1 << 4;
-
-    private readonly UdpClient _udp = new(Port);
-    private readonly object _gate = new();
-    private readonly Dictionary<byte, IPEndPoint> _clients = new();
-    private readonly Dictionary<byte, uint> _lastSequences = new();
-    private readonly List<Bullet> _bullets = new();
-    private readonly List<BulletSnapshot>[] _history = new List<BulletSnapshot>[HistoryLength];
-    private readonly JsonSerializerOptions _jsonOptions = new()
-    {
-        PropertyNamingPolicy = null,
-        IncludeFields = true
-    };
-
-    private volatile bool _withCalculations = true;
-    private volatile bool _running = true;
-    private int _tick;
-    private int _nextBulletId = 1;
-    private int _snapshotSequence;
-    private int _collisionUntilTick;
-    private bool _isColliding;
-    private float _hitX;
-    private float _hitY;
-
-    public async Task RunAsync()
-    {
-        Console.Title = "Lag Compensation UDP Server";
-        Console.WriteLine($"[SERVER] UDP listening on 0.0.0.0:{Port}");
-        Console.WriteLine("[SERVER] SPACE toggles With/Without Calculations. Ctrl+C exits.");
-        for (int i = 0; i < HistoryLength; i++)
-            _history[i] = new List<BulletSnapshot>();
-
-        _ = Task.Run(ReceiveLoopAsync);
-        _ = Task.Run(InputLoop);
-
-        var clock = Stopwatch.StartNew();
-        long nextFrame = 0;
-
-        while (_running)
-        {
-            nextFrame += Stopwatch.Frequency / TickRate;
-            lock (_gate)
-            {
-                SimulateTick();
-                SaveHistory();
-                _tick++;
-            }
-
-            await BroadcastSnapshotAsync();
-            long remaining = nextFrame - clock.ElapsedTicks;
-            if (remaining > 0)
-                await Task.Delay(TimeSpan.FromSeconds((double)remaining / Stopwatch.Frequency));
-            else if (remaining < -Stopwatch.Frequency)
-                nextFrame = clock.ElapsedTicks;
-        }
-
-        _udp.Dispose();
+    public static async Task Main(){
+        var s=new Program(); Console.WriteLine("[SERVER STARTED] UDP 9050 | 60 FPS");
+        Console.WriteLine("[MODE] WITH CALCULATIONS"); Console.WriteLine("SPACE: toggle mode | Ctrl+C: stop");
+        _=Task.Run(s.ReceiveLoop); new Thread(s.InputLoop){IsBackground=true}.Start();
+        Console.CancelKeyPress+=(_,e)=>{e.Cancel=true;s.stop.Cancel();};
+        long next=System.Diagnostics.Stopwatch.GetTimestamp();
+        try{while(!s.stop.IsCancellationRequested){
+            s.ProcessIncoming();s.Simulate();s.SaveHistory();s.Broadcast();
+            next+=System.Diagnostics.Stopwatch.Frequency/Rate;
+            long wait=next-System.Diagnostics.Stopwatch.GetTimestamp();
+            if(wait>0) await Task.Delay(TimeSpan.FromSeconds(wait/(double)System.Diagnostics.Stopwatch.Frequency),s.stop.Token);
+            else if(wait < -System.Diagnostics.Stopwatch.Frequency) next=System.Diagnostics.Stopwatch.GetTimestamp();
+        }}catch(OperationCanceledException){} finally{s.udp.Dispose();}
+        Console.WriteLine("[SERVER STOPPED]");
     }
-
-    private async Task ReceiveLoopAsync()
-    {
-        while (_running)
-        {
-            try
-            {
-                UdpReceiveResult packet = await _udp.ReceiveAsync();
-                if (packet.Buffer.Length != 10)
-                    continue;
-
-                byte clientId = packet.Buffer[0];
-                if (clientId is not (1 or 2))
-                    continue;
-
-                uint sequence = BitConverter.ToUInt32(packet.Buffer, 1);
-                byte inputMask = packet.Buffer[5];
-                uint clientTimestamp = BitConverter.ToUInt32(packet.Buffer, 6);
-
-                lock (_gate)
-                {
-                    if (!_clients.ContainsKey(clientId))
-                    {
-                        _clients[clientId] = packet.RemoteEndPoint;
-                        Console.WriteLine($"[CLIENT CONNECTED] Player {clientId} from {packet.RemoteEndPoint}");
-                    }
-                    else
-                    {
-                        _clients[clientId] = packet.RemoteEndPoint;
-                    }
-
-                    if (_lastSequences.TryGetValue(clientId, out uint previous) &&
-                        unchecked((int)(sequence - previous)) <= 0)
-                        continue;
-
-                    _lastSequences[clientId] = sequence;
-
-                    if ((inputMask & FireMask) != 0)
-                        RegisterShot(clientId, clientTimestamp);
-                }
-            }
-            catch (ObjectDisposedException) { break; }
-            catch (SocketException) when (!_running) { break; }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[UDP RECEIVE ERROR] {ex.Message}");
-            }
-        }
-    }
-
-    private void RegisterShot(byte owner, uint clientTimestamp)
-    {
-        int startTick = _tick;
-        if (_withCalculations)
-        {
-            // This proof of concept assumes the server and Unity client run on the
-            // same machine, so both use the same OS millisecond tick clock.
-            // The signed subtraction is wrap-safe for delays shorter than ~24 days.
-            int packetAgeMs = unchecked((int)((uint)Environment.TickCount64 - clientTimestamp));
-            packetAgeMs = Math.Clamp(packetAgeMs, 0, 1000);
-            int rewindTicks = (int)Math.Round(packetAgeMs * TickRate / 1000.0);
-            startTick = Math.Max(_tick - HistoryLength + 1, _tick - rewindTicks);
-        }
-
-        var bullet = CreateBullet(owner);
-        if (_withCalculations && startTick < _tick)
-        {
-            // Replay the shot through the saved world states. The candidate shot
-            // is evaluated at each historical tick against bullets that existed then.
-            for (int historicalTick = startTick; historicalTick < _tick; historicalTick++)
-            {
-                float elapsed = (_tick - historicalTick) * TickSeconds;
-                GetPosition(owner, elapsed, out float x, out float y);
-                if (FindHistoricalCollision(owner, x, y, historicalTick, out float hitX, out float hitY))
-                {
-                    SetForbidden(hitX, hitY);
-                    bullet.X = hitX;
-                    bullet.Y = hitY;
-                    bullet.Active = false;
-                    _bullets.Add(bullet);
-                    return;
-                }
-            }
-
-            float currentAge = (_tick - startTick) * TickSeconds;
-            GetPosition(owner, currentAge, out bullet.X, out bullet.Y);
-        }
-
-        _bullets.Add(bullet);
-    }
-
-    private Bullet CreateBullet(byte owner)
-    {
-        GetTurret(owner, out float x, out float y);
-        return new Bullet { Id = _nextBulletId++, Owner = owner, X = x, Y = y };
-    }
-
-    private bool FindHistoricalCollision(byte owner, float x, float y, int tick, out float hitX, out float hitY)
-    {
-        hitX = x;
-        hitY = y;
-        List<BulletSnapshot> past = _history[PositiveModulo(tick, HistoryLength)];
-        foreach (BulletSnapshot other in past)
-        {
-            if (other.owner == owner)
-                continue;
-
-            float dx = x - other.x;
-            float dy = y - other.y;
-            if (dx * dx + dy * dy <= CollisionRadius * CollisionRadius)
-            {
-                hitX = (x + other.x) * 0.5f;
-                hitY = (y + other.y) * 0.5f;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void SimulateTick()
-    {
-        foreach (Bullet bullet in _bullets)
-        {
-            if (!bullet.Active)
-                continue;
-
-            bullet.X += (bullet.Owner == 1 ? 1f : -1f) * BulletSpeed * TickSeconds * 0.8944272f;
-            bullet.Y += (bullet.Owner == 1 ? 1f : -1f) * BulletSpeed * TickSeconds * 0.4472136f;
-        }
-
-        for (int i = 0; i < _bullets.Count; i++)
-        {
-            Bullet a = _bullets[i];
-            if (!a.Active) continue;
-
-            for (int j = i + 1; j < _bullets.Count; j++)
-            {
-                Bullet b = _bullets[j];
-                if (!b.Active || a.Owner == b.Owner) continue;
-
-                float dx = a.X - b.X;
-                float dy = a.Y - b.Y;
-                if (dx * dx + dy * dy <= CollisionRadius * CollisionRadius)
-                {
-                    SetForbidden((a.X + b.X) * 0.5f, (a.Y + b.Y) * 0.5f);
-                    a.Active = false;
-                    b.Active = false;
+    async Task ReceiveLoop(){while(!stop.IsCancellationRequested)try{
+        var r=await udp.ReceiveAsync(stop.Token);incoming.Enqueue((r.Buffer,r.RemoteEndPoint));
+    }catch(OperationCanceledException){break;}catch(ObjectDisposedException){break;}catch(SocketException e){Console.WriteLine(e.Message);}}
+    void InputLoop(){while(!stop.IsCancellationRequested)try{if(Console.ReadKey(true).Key==ConsoleKey.Spacebar){
+        withCalculations=!withCalculations;Console.WriteLine(withCalculations?"[MODE] WITH CALCULATIONS":"[MODE] WITHOUT CALCULATIONS");
+    }}catch(InvalidOperationException){Thread.Sleep(100);}}
+    void ProcessIncoming(){while(incoming.TryDequeue(out var p)){
+        if(p.data.Length!=10)continue;byte player=p.data[0];if(player is not(1 or 2))continue;
+        uint seq=BitConverter.ToUInt32(p.data,1);byte mask=p.data[5];uint clientMs=BitConverter.ToUInt32(p.data,6);
+        if(!clients.TryGetValue(p.ep,out byte known)){if(clients.Values.Contains(player))continue;clients[p.ep]=player;Console.WriteLine($"[CLIENT CONNECTED] Player {player} from {p.ep}");}
+        else if(known!=player)continue;
+        if(lastSeq.TryGetValue(player,out uint old)&&unchecked((int)(seq-old))<=0)continue;lastSeq[player]=seq;
+        if((mask&(1<<4))!=0)Fire(player,seq,clientMs);
+    }}
+    void Fire(byte owner,uint seq,uint clientMs){
+        if(collided)return;
+        long age=unchecked((int)((uint)Environment.TickCount-clientMs));
+        age=Math.Clamp(age,0,(int)(1000f*(HistorySize-2)/Rate));
+        long fireTick=Math.Max(0,tick-(long)Math.Round(age*Rate/1000d));
+        V origin=owner==1?P1:P2,dir=owner==1?D1:D2;
+        var shot=new Bullet(nextId++,owner,origin,dir);
+        if(withCalculations){
+            // Replay this shot through the stored authoritative world states.
+            for(long t=fireTick;t<=tick;t++){
+                Frame? f=history[(int)(t%HistorySize)];if(f==null||f.tick!=t)continue;
+                V pos=origin+dir*(Speed*((float)(t-fireTick)/Rate));
+                foreach(var other in f.bullets)if(other.owner!=owner&&V.Dist2(pos,other.pos)<=Radius*Radius){
+                    Collision(shot,other.id,(pos+other.pos)*.5f);return;
                 }
             }
         }
-
-        _bullets.RemoveAll(b => !b.Active || Math.Abs(b.X) > 8.5f || Math.Abs(b.Y) > 4.5f);
-        if (_isColliding && _tick >= _collisionUntilTick)
-            _isColliding = false;
+        // No rewind: delayed packets spawn at their arrival time.
+        bullets.Add(shot);
     }
-
-    private void SetForbidden(float x, float y)
-    {
-        _isColliding = true;
-        _hitX = x;
-        _hitY = y;
-        _collisionUntilTick = _tick + 120;
-    }
-
-    private void SaveHistory()
-    {
-        List<BulletSnapshot> frame = _history[PositiveModulo(_tick, HistoryLength)];
-        frame.Clear();
-        foreach (Bullet bullet in _bullets)
-            if (bullet.Active)
-                frame.Add(bullet.ToSnapshot());
-    }
-
-    private async Task BroadcastSnapshotAsync()
-    {
-        IPEndPoint[] endpoints;
-        byte[] bytes;
-
-        lock (_gate)
-        {
-            endpoints = _clients.Values.Distinct().ToArray();
-            var snapshot = new WorldSnapshot
-            {
-                sequenceID = _snapshotSequence++,
-                p1X = -7f,
-                p1Y = -3.5f,
-                p2X = 7f,
-                p2Y = 3.5f,
-                isColliding = _isColliding,
-                withCalculations = _withCalculations,
-                message = _isColliding ? "FORBIDDEN" : (_clients.Count < 2 ? "WAITING FOR PLAYERS" : "CLEAR"),
-                hitX = _hitX,
-                hitY = _hitY,
-                bullets = _bullets.Where(b => b.Active).Select(b => b.ToSnapshot()).ToArray()
-            };
-            bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, _jsonOptions);
-        }
-
-        foreach (IPEndPoint endpoint in endpoints)
-        {
-            try { await _udp.SendAsync(bytes, bytes.Length, endpoint); }
-            catch (SocketException ex) { Console.WriteLine($"[UDP SEND ERROR] {ex.Message}"); }
-        }
-    }
-
-    private void InputLoop()
-    {
-        while (_running)
-        {
-            try
-            {
-                ConsoleKeyInfo key = Console.ReadKey(intercept: true);
-                if (key.Key == ConsoleKey.Spacebar)
-                {
-                    _withCalculations = !_withCalculations;
-                    lock (_gate)
-                    {
-                        _isColliding = false;
-                        _bullets.Clear();
-                        _collisionUntilTick = 0;
-                    }
-                    Console.WriteLine(_withCalculations
-                        ? "[MODE] WITH CALCULATIONS (rewind + replay)"
-                        : "[MODE] WITHOUT CALCULATIONS (spawn on arrival)");
-                }
-                else if (key.Key == ConsoleKey.Escape)
-                {
-                    _running = false;
-                    break;
-                }
+    void Simulate(){
+        if(collided){tick++;return;}
+        foreach(var b in bullets)b.pos+=b.dir*(Speed/Rate);
+        for(int i=0;i<bullets.Count;i++)for(int j=i+1;j<bullets.Count;j++){
+            if(bullets[i].owner==bullets[j].owner)continue;
+            if(V.Dist2(bullets[i].pos,bullets[j].pos)<=Radius*Radius){
+                Collision(bullets[i],bullets[j].id,(bullets[i].pos+bullets[j].pos)*.5f);return;
             }
-            catch (InvalidOperationException) { break; }
         }
+        // Shots terminate at the shared apex. A late, non-rewound shot therefore misses.
+        bullets.RemoveAll(b=>V.Dist(b.origin,b.pos)>=MaxTravel);tick++;
     }
-
-    private static void GetTurret(byte owner, out float x, out float y)
-    {
-        x = owner == 1 ? -7f : 7f;
-        y = owner == 1 ? -3.5f : 3.5f;
+    void Collision(Bullet shot,int other,V point){
+        collided=true;hit=point;message="FORBIDDEN";bullets.RemoveAll(b=>b.id==shot.id||b.id==other);
+        Console.WriteLine($"[FORBIDDEN] Bullets collided at ({point.x:F2}, {point.y:F2})");
     }
-
-    private static void GetPosition(byte owner, float elapsed, out float x, out float y)
-    {
-        GetTurret(owner, out x, out y);
-        float direction = owner == 1 ? 1f : -1f;
-        x += direction * BulletSpeed * elapsed * 0.8944272f;
-        y += direction * BulletSpeed * elapsed * 0.4472136f;
+    void SaveHistory()=>history[(int)(tick%HistorySize)]=new Frame(tick,bullets.Select(b=>new HBullet(b.id,b.owner,b.pos)).ToArray());
+    void Broadcast(){
+        var s=new WorldSnapshot{sequenceID=++snapshotSeq,p1X=P1.x,p1Y=P1.y,p2X=P2.x,p2Y=P2.y,
+            isColliding=collided,withCalculations=withCalculations,message=message,hitX=hit.x,hitY=hit.y,
+            bullets=bullets.Select(b=>new BulletSnapshot{id=b.id,owner=b.owner,x=b.pos.x,y=b.pos.y}).ToArray()};
+        byte[] data=JsonSerializer.SerializeToUtf8Bytes(s,JsonOptions);
+        foreach(var ep in clients.Keys.ToArray())try{udp.Send(data,data.Length,ep);}catch(SocketException){}
     }
-
-    private static int PositiveModulo(int value, int divisor) => (value % divisor + divisor) % divisor;
-
-    public static async Task Main()
-    {
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; };
-        await new Server().RunAsync();
+    sealed record Frame(long tick,HBullet[] bullets);sealed record HBullet(int id,byte owner,V pos);
+    sealed class Bullet{public int id;public byte owner;public V origin,pos,dir;public Bullet(int i,byte o,V p,V d){id=i;owner=o;origin=pos=p;dir=d;}}
+    readonly record struct V(float x,float y){
+        public static V Unit(float x,float y){float n=MathF.Sqrt(x*x+y*y);return new(x/n,y/n);}
+        public static float Dist2(V a,V b){float x=a.x-b.x,y=a.y-b.y;return x*x+y*y;}
+        public static float Dist(V a,V b)=>MathF.Sqrt(Dist2(a,b));
+        public static V operator +(V a,V b)=>new(a.x+b.x,a.y+b.y);
+        public static V operator *(V a,float n)=>new(a.x*n,a.y*n);
     }
 }
+public sealed class WorldSnapshot{
+ public uint sequenceID; public float p1X,p1Y,p2X,p2Y; public bool isColliding,withCalculations;
+ public string message=""; public float hitX,hitY; public BulletSnapshot[] bullets=Array.Empty<BulletSnapshot>();
+}
+public sealed class BulletSnapshot{public int id,owner;public float x,y;}
